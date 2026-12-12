@@ -16,24 +16,28 @@ final class WebhookController
 {
     public function __invoke(Request $request, string $driver, WebhookProcessor $processor, BillingManager $billing): Response
     {
-        $headers = [];
+        $enabled = config('billing.webhooks.drivers', []);
+        if (config('billing.webhooks.enabled') !== true || ! is_array($enabled)
+            || ! in_array($driver, $enabled, true) || ! in_array($driver, $billing->registeredDrivers(), true)
+            || ($driver === 'fake' && ! app()->environment('local', 'testing'))) {
+            return response('', 404);
+        }
 
+        $headers = [];
         foreach ($request->headers->all() as $name => $values) {
             $headers[$name] = array_map('strval', $values);
         }
-
-        $webhookRequest = new WebhookRequest($request->getMethod(), $request->getContent(), $headers, $request->ip(), new DateTimeImmutable);
-
-        if ($request->isMethod('GET')) {
+        $webhook = new WebhookRequest($request->getMethod(), $request->getContent(), $headers, $request->ip(), new DateTimeImmutable);
+        if ($request->isMethod('GET') || $request->isMethod('HEAD')) {
             $instance = $billing->driver($driver);
 
-            return $instance instanceof HandlesWebhookProbes && $instance->handlesWebhookProbe($webhookRequest)
+            return $instance instanceof HandlesWebhookProbes && $instance->handlesWebhookProbe($webhook)
                 ? response('', 200)
-                : response('', 405);
+                : response('', 405)->header('Allow', 'POST');
         }
 
         try {
-            $processor->receive($driver, $webhookRequest);
+            $processor->receive($driver, $webhook);
         } catch (InvalidWebhookSignature) {
             return response('', 400);
         }

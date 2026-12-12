@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Andriichuk\LaravelBilling\Models;
 
 use Andriichuk\LaravelBilling\BillingManager;
+use Andriichuk\LaravelBilling\Casts\UtcDateTime;
 use Andriichuk\LaravelBilling\Concerns\ComparesJsonAttributes;
 use Andriichuk\LaravelBilling\Contracts\ManagesSubscriptions;
 use Andriichuk\LaravelBilling\Contracts\SupportsPlanChanges;
@@ -19,6 +20,7 @@ use Andriichuk\LaravelBilling\Exceptions\UnsupportedCapability;
 use Andriichuk\LaravelBilling\Support\BillingSynchronizer;
 use Andriichuk\LaravelBilling\ValueObjects\SubscriptionReference;
 use Carbon\CarbonImmutable;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\MorphTo;
 
@@ -49,7 +51,7 @@ class Subscription extends Model
 
     protected function casts(): array
     {
-        return ['status' => SubscriptionStatus::class, 'billing_interval' => BillingInterval::class, 'quantity' => 'integer', 'billing_interval_count' => 'integer', 'auto_renew' => 'boolean', 'trial_ends_at' => 'immutable_datetime', 'next_charge_at' => 'immutable_datetime', 'ends_at' => 'immutable_datetime', 'paused_at' => 'immutable_datetime', 'provider_data' => 'array', 'metadata' => 'array'];
+        return ['status' => SubscriptionStatus::class, 'billing_interval' => BillingInterval::class, 'quantity' => 'integer', 'billing_interval_count' => 'integer', 'auto_renew' => 'boolean', 'trial_ends_at' => UtcDateTime::class, 'next_charge_at' => UtcDateTime::class, 'ends_at' => UtcDateTime::class, 'paused_at' => UtcDateTime::class, 'provider_data' => 'array', 'metadata' => 'array'];
     }
 
     /**
@@ -97,7 +99,25 @@ class Subscription extends Model
 
     public function valid(): bool
     {
-        return $this->active() || $this->onTrial() || $this->onGracePeriod() || $this->status === SubscriptionStatus::PastDue;
+        return ($this->ends_at === null || $this->ends_at->isFuture())
+            && ($this->active() || $this->onTrial() || $this->onGracePeriod() || $this->status === SubscriptionStatus::PastDue);
+    }
+
+    public function occupiesSlot(): bool
+    {
+        return $this->status !== SubscriptionStatus::Finished
+            && ($this->ends_at === null || $this->ends_at->isFuture())
+            && (! $this->canceled() || $this->onGracePeriod());
+    }
+
+    /**
+     * @param  Builder<static>  $query
+     */
+    public function scopeOccupyingSlot(Builder $query): void
+    {
+        $query->where('status', '<>', SubscriptionStatus::Finished)
+            ->where(fn (Builder $query) => $query->whereNull('ends_at')->orWhere('ends_at', '>', now()->utc()->format($this->getDateFormat())))
+            ->where(fn (Builder $query) => $query->where('status', '<>', SubscriptionStatus::Canceled)->orWhereNotNull('ends_at'));
     }
 
     public function syncFromProvider(): self
@@ -120,7 +140,6 @@ class Subscription extends Model
     public function changePlan(string $price, array $providerOptions = []): self
     {
         $driver = app(BillingManager::class)->require(Capability::PlanChanges, $this->driver);
-
         if (! $driver instanceof SupportsPlanChanges) {
             throw UnsupportedCapability::for($driver, Capability::PlanChanges);
         }
@@ -134,7 +153,6 @@ class Subscription extends Model
     public function changeQuantity(int $quantity, array $providerOptions = []): self
     {
         $driver = app(BillingManager::class)->require(Capability::QuantityChanges, $this->driver);
-
         if (! $driver instanceof SupportsQuantityChanges) {
             throw UnsupportedCapability::for($driver, Capability::QuantityChanges);
         }
@@ -159,7 +177,6 @@ class Subscription extends Model
     private function subscriptionDriver(): ManagesSubscriptions
     {
         $driver = app(BillingManager::class)->require(Capability::Subscriptions, $this->driver);
-
         if (! $driver instanceof ManagesSubscriptions) {
             throw UnsupportedCapability::for($driver, Capability::Subscriptions);
         }
@@ -170,7 +187,6 @@ class Subscription extends Model
     private function pausingDriver(): SupportsSubscriptionPausing
     {
         $driver = app(BillingManager::class)->require(Capability::SubscriptionPausing, $this->driver);
-
         if (! $driver instanceof SupportsSubscriptionPausing) {
             throw UnsupportedCapability::for($driver, Capability::SubscriptionPausing);
         }
@@ -181,11 +197,13 @@ class Subscription extends Model
     private function synchronize(SubscriptionData $data): self
     {
         $billable = $this->billable()->first();
-
         if (! $billable instanceof Model) {
             throw new \LogicException('Subscription has no billable model.');
         }
 
-        return app(BillingSynchronizer::class)->subscription($billable, $this->driver, $data);
+        $sync = app(BillingSynchronizer::class);
+        $sync->assertReference($this->provider_subscription_id, $data->reference->id);
+
+        return $sync->projectAfterRequest($billable, $this->driver, $data, $sync->version($this));
     }
 }

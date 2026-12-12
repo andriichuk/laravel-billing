@@ -21,11 +21,19 @@ final class FakeSubscriptionGateway implements ManagesSubscriptions
     public function createSubscription(CreateSubscriptionData $data): SubscriptionData
     {
         $this->store->record('createSubscription', $data);
+        if ($data->idempotencyKey !== null && isset($this->store->subscriptionCreates[$data->idempotencyKey])) {
+            return $this->store->subscriptionCreates[$data->idempotencyKey];
+        }
         $id = 'sub_fake_'.(++$this->store->subscriptionSequence);
         $trial = $data->trialDays === null ? null : new DateTimeImmutable("+{$data->trialDays} days");
         $status = $data->trialDays !== null && $data->trialDays > 0 ? SubscriptionStatus::Trialing : SubscriptionStatus::Active;
 
-        return $this->store->subscriptions[$id] = new SubscriptionData(new SubscriptionReference($id), $data->type, $status, $data->customer?->id, priceId: $data->price, quantity: $data->quantity, trialEndsAt: $trial, providerData: ['fake' => true], metadata: $data->metadata);
+        $created = $this->store->subscriptions[$id] = new SubscriptionData(new SubscriptionReference($id), $data->type, $status, $data->customer?->id, priceId: $data->price, quantity: $data->quantity, trialEndsAt: $trial, providerData: ['fake' => true], metadata: $data->metadata);
+        if ($data->idempotencyKey !== null) {
+            $this->store->subscriptionCreates[$data->idempotencyKey] = $created;
+        }
+
+        return $created;
     }
 
     public function updateSubscription(SubscriptionReference $subscription, UpdateSubscriptionData $data): SubscriptionData

@@ -160,6 +160,13 @@ final class FakeDriver implements BillingDriver, ManagesCustomers, ManagesSubscr
     public function addReconciliationResult(ReconciliationResult $result): self
     {
         $this->store->reconciliationResults[] = $result;
+        $resource = $result->resource;
+        $id = $resource->reference->id;
+        match (true) {
+            $resource instanceof CustomerData => $this->store->customers[$id] = $resource,
+            $resource instanceof SubscriptionData => $this->store->subscriptions[$id] = $resource,
+            $resource instanceof TransactionData => $this->store->transactions[$id] = $resource,
+        };
 
         return $this;
     }

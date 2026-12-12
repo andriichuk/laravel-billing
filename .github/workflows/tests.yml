@@ -23,3 +23,86 @@ jobs:
           dependency-versions: highest
       - run: composer validate --strict --no-check-publish
       - run: composer check
+
+  database-integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - driver: mysql
+            image: mysql:8.4
+            extension: pdo_mysql
+            port: 3306
+            health: mysqladmin ping -h 127.0.0.1
+          - driver: pgsql
+            image: postgres:17
+            extension: pdo_pgsql
+            port: 5432
+            health: pg_isready -U billing -d laravel_billing_test
+    services:
+      billing-db:
+        image: ${{ matrix.image }}
+        env:
+          MYSQL_ROOT_PASSWORD: billing-root
+          MYSQL_DATABASE: laravel_billing_test
+          MYSQL_USER: billing
+          MYSQL_PASSWORD: billing-test
+          POSTGRES_DB: laravel_billing_test
+          POSTGRES_USER: billing
+          POSTGRES_PASSWORD: billing-test
+        ports:
+          - "${{ matrix.port }}:${{ matrix.port }}"
+        options: >-
+          --health-cmd "${{ matrix.health }}"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      BILLING_TEST_DATABASE_DRIVER: ${{ matrix.driver }}
+      BILLING_TEST_DATABASE_PORT: ${{ matrix.port }}
+      BILLING_TEST_DATABASE_PASSWORD: billing-test
+    steps:
+      - uses: actions/checkout@v5
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.5'
+          extensions: ${{ matrix.extension }}
+          coverage: none
+          tools: composer:v2
+      - uses: ramsey/composer-install@v3
+      - run: vendor/bin/phpunit --filter DatabaseIntegrationTest
+
+  bluesnap-consumer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/checkout@v5
+        with:
+          repository: andriichuk/laravel-billing-bluesnap
+          ref: 70d8f094d9b55981889563112fceb7ce7920f19e
+          path: .integration/bluesnap-driver
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.5'
+          coverage: none
+          tools: composer:v2
+      - name: Install the driver against the core under review
+        env:
+          BILLING_WEBHOOKS_ENABLED: 'true'
+          BILLING_WEBHOOK_DRIVERS: bluesnap
+        working-directory: .integration/bluesnap-driver
+        run: |
+          php -r '
+              $manifest = json_decode(file_get_contents("composer.json"), true, flags: JSON_THROW_ON_ERROR);
+              array_unshift($manifest["repositories"], [
+                  "type" => "path",
+                  "url" => getenv("GITHUB_WORKSPACE"),
+                  "options" => ["versions" => ["andriichuk/laravel-billing" => "0.2.0"]],
+              ]);
+              file_put_contents("composer.json", json_encode($manifest, JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR));
+          '
+          composer update --with andriichuk/bluesnap-php-sdk:0.2.1 --no-interaction --prefer-dist
+          composer test

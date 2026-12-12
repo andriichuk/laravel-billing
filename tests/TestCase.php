@@ -23,6 +23,10 @@ abstract class TestCase extends Orchestra
         $app['config']->set('database.default', 'testing');
         $app['config']->set('database.connections.testing', ['driver' => 'sqlite', 'database' => ':memory:', 'prefix' => '']);
         $app['config']->set('queue.default', 'sync');
+        $app['config']->set('billing.default', 'fake');
+        $app['config']->set('billing.drivers.fake', ['enabled' => true, 'secret' => 'fake-secret']);
+        $app['config']->set('billing.webhooks.enabled', true);
+        $app['config']->set('billing.webhooks.drivers', ['fake']);
     }
 
     protected function defineDatabaseMigrations(): void

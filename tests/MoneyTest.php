@@ -28,6 +28,13 @@ final class MoneyTest extends TestCase
     }
 
     #[Test]
+    public function it_rejects_floats_before_a_weak_caller_can_truncate_them(): void
+    {
+        $this->expectException(InvalidBillingPayload::class);
+        require __DIR__.'/Fixtures/weak-money-caller.inc';
+    }
+
+    #[Test]
     public function it_rejects_invalid_currency_codes(): void
     {
         $this->expectException(InvalidBillingPayload::class);

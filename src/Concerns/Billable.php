@@ -9,12 +9,15 @@ use Andriichuk\LaravelBilling\Builders\SubscriptionBuilder;
 use Andriichuk\LaravelBilling\Contracts\BillingDriver;
 use Andriichuk\LaravelBilling\Contracts\ManagesCustomers;
 use Andriichuk\LaravelBilling\Data\CreateCustomerData;
+use Andriichuk\LaravelBilling\Data\CustomerData;
 use Andriichuk\LaravelBilling\Data\UpdateCustomerData;
 use Andriichuk\LaravelBilling\Enums\Capability;
 use Andriichuk\LaravelBilling\Exceptions\UnsupportedCapability;
 use Andriichuk\LaravelBilling\Models\Customer;
 use Andriichuk\LaravelBilling\Models\Subscription;
 use Andriichuk\LaravelBilling\Models\Transaction;
+use Andriichuk\LaravelBilling\Support\BillingCreation;
+use Andriichuk\LaravelBilling\Support\BillingModels;
 use Andriichuk\LaravelBilling\Support\BillingSynchronizer;
 use Andriichuk\LaravelBilling\ValueObjects\CustomerReference;
 use Illuminate\Database\Eloquent\Model;
@@ -35,7 +38,7 @@ trait Billable
      */
     public function billingCustomers(): MorphMany
     {
-        return $this->morphMany($this->billingModelClass('customer', Customer::class), 'billable');
+        return $this->morphMany(BillingModels::resolve('customer', Customer::class), 'billable');
     }
 
     public function billingCustomer(?string $driver = null): ?Customer
@@ -49,24 +52,31 @@ trait Billable
      * @param  array<string, mixed>  $metadata
      * @param  array<string, mixed>  $providerOptions
      */
-    public function createBillingCustomer(?string $driver = null, ?string $name = null, ?string $email = null, array $metadata = [], array $providerOptions = []): Customer
+    public function createBillingCustomer(?string $driver = null, ?string $name = null, ?string $email = null, array $metadata = [], array $providerOptions = [], ?string $idempotencyKey = null): Customer
     {
         $manager = app(BillingManager::class);
         $resolved = $manager->require(Capability::Customers, $driver);
-
         if (! $resolved instanceof ManagesCustomers) {
             throw UnsupportedCapability::for($resolved, Capability::Customers);
         }
-
         $key = $this->getKey();
-
-        if (! is_int($key) && ! is_string($key)) {
+        if (! $this->exists || (! is_int($key) && ! is_string($key))) {
             throw new \LogicException('The billable model must be persisted.');
         }
+        $model = BillingModels::resolve('customer', Customer::class);
+        $driverName = $resolved->name();
+        $type = $this->getMorphClass();
+        $key = (string) $key;
 
-        $result = $resolved->createCustomer(new CreateCustomerData($this->getMorphClass(), (string) $key, $name, $email, $metadata, $providerOptions));
-
-        return app(BillingSynchronizer::class)->customer($this, $resolved->name(), $result);
+        return app(BillingCreation::class)->run(
+            new $model,
+            BillingCreation::slot(['customer', $type, $key, $driverName]),
+            $idempotencyKey,
+            [$name, $email, $metadata, $providerOptions],
+            fn (): ?Customer => $this->billingCustomer($driverName),
+            fn (string $operationKey): CustomerData => $resolved->createCustomer(new CreateCustomerData($type, $key, $name, $email, $metadata, $providerOptions, $operationKey)),
+            fn (CustomerData $data): Customer => app(BillingSynchronizer::class)->customer($this, $driverName, $data),
+        );
     }
 
     /**
@@ -77,20 +87,19 @@ trait Billable
     {
         $manager = app(BillingManager::class);
         $resolved = $manager->require(Capability::Customers, $driver);
-
         if (! $resolved instanceof ManagesCustomers) {
             throw UnsupportedCapability::for($resolved, Capability::Customers);
         }
-
         $customer = $this->billingCustomer($resolved->name());
-
         if ($customer === null) {
             return $this->createBillingCustomer($resolved->name(), $name, $email, $metadata, $providerOptions);
         }
-
+        $sync = app(BillingSynchronizer::class);
+        $version = $sync->version($customer);
         $result = $resolved->updateCustomer(new CustomerReference($customer->provider_customer_id), new UpdateCustomerData($name, $email, $metadata, $providerOptions));
+        $sync->assertReference($customer->provider_customer_id, $result->reference->id);
 
-        return app(BillingSynchronizer::class)->customer($this, $resolved->name(), $result);
+        return $sync->projectAfterRequest($this, $resolved->name(), $result, $version);
     }
 
     /**
@@ -98,14 +107,16 @@ trait Billable
      */
     public function subscriptions(): MorphMany
     {
-        return $this->morphMany($this->billingModelClass('subscription', Subscription::class), 'billable');
+        return $this->morphMany(BillingModels::resolve('subscription', Subscription::class), 'billable');
     }
 
     public function subscription(string $type = 'default', ?string $driver = null): ?Subscription
     {
         $driver ??= app(BillingManager::class)->defaultDriver();
 
-        return $this->subscriptions()->where('driver', $driver)->where('type', $type)->first();
+        $history = $this->subscriptions()->where('driver', $driver)->where('type', $type)->latest('id');
+
+        return (clone $history)->occupyingSlot()->first() ?? $history->first();
     }
 
     public function subscribed(string $type = 'default', ?string $price = null, ?string $driver = null): bool
@@ -125,23 +136,6 @@ trait Billable
      */
     public function billingTransactions(): MorphMany
     {
-        return $this->morphMany($this->billingModelClass('transaction', Transaction::class), 'billable');
-    }
-
-    /**
-     * @template TModel of \Illuminate\Database\Eloquent\Model
-     *
-     * @param  class-string<TModel>  $default
-     * @return class-string<TModel>
-     */
-    private function billingModelClass(string $key, string $default): string
-    {
-        $configured = config("billing.models.{$key}", $default);
-
-        if (! is_string($configured) || ! is_a($configured, $default, true)) {
-            throw new \LogicException("Configured billing model [{$key}] must extend {$default}.");
-        }
-
-        return $configured;
+        return $this->morphMany(BillingModels::resolve('transaction', Transaction::class), 'billable');
     }
 }

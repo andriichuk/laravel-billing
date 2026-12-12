@@ -13,7 +13,7 @@ final readonly class Money implements JsonSerializable
 
     public string $currency;
 
-    public function __construct(string|int $amount, string $currency)
+    public function __construct(mixed $amount, string $currency)
     {
         $this->amount = self::normalizeAmount($amount);
         $currency = strtoupper(trim($currency));
@@ -25,8 +25,11 @@ final readonly class Money implements JsonSerializable
         $this->currency = $currency;
     }
 
-    public static function normalizeAmount(string|int $amount): string
+    public static function normalizeAmount(mixed $amount): string
     {
+        if (! is_string($amount) && ! is_int($amount)) {
+            throw InvalidBillingPayload::because('Money amount must be a decimal string or integer.');
+        }
         $value = trim((string) $amount);
 
         if (preg_match('/^-?\d+(?:\.\d+)?$/', $value) !== 1) {

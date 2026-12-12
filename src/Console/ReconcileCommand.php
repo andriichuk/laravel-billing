@@ -20,7 +20,7 @@ final class ReconcileCommand extends Command
         {--id= : Target one provider resource ID}
         {--since= : Provider-supported lower bound, as a date/time}
         {--cursor= : Provider cursor to resume after}
-        {--page-size=100 : Number of provider resources per page}
+        {--page-size= : Number of provider resources per page}
         {--dry-run : Inspect changes without writing or dispatching events}
         {--force : Replay lifecycle events even when projections are unchanged}';
 
@@ -52,7 +52,7 @@ final class ReconcileCommand extends Command
         $force = (bool) $this->option('force');
         $cursor = $this->option('cursor');
         $cursor = is_string($cursor) && trim($cursor) !== '' ? trim($cursor) : null;
-        $pageSize = filter_var($this->option('page-size'), FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+        $pageSize = filter_var($this->option('page-size') ?? config('billing.reconciliation.chunk_size', 100), FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
 
         if (! is_int($pageSize)) {
             $this->components->error('--page-size must be a positive integer.');

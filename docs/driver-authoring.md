@@ -51,9 +51,11 @@ Preserve the original throwable as the exception previous value when it is safe 
 
 `verifyWebhook(WebhookRequest)` receives the exact raw body, normalized multi-value headers, source IP, method, and receipt time. Verify signatures before parsing or persistence. Throw `InvalidWebhookSignature` on failure.
 
-`parseWebhook()` returns a stable provider event key, provider event type, optional resource identifier, sanitized payload, and zero or more normalized events. Stable keys must deduplicate redelivery forever within a driver. Unknown valid events should return zero normalized events; the core stores and marks them ignored.
+`parseWebhook()` returns a stable provider event key, provider event type, optional resource identifier, sanitized payload, and zero or more normalized events. Use the same event key for every redelivery within a driver. The ledger deduplicates keys while their rows are retained. Unknown valid events should return zero normalized events; the core stores and marks them ignored.
 
-Map provider payloads to the typed normalized events in `Data\Events`. New resources must include `billable_type` and `billable_id`; existing resources can be matched by driver and provider identifier. Attribute names must match the normalized database projection.
+Map provider payloads to the typed normalized events in `Data\Events`. Match established resources by driver and provider reference. For new resources, include `billable_type` and `billable_id` or a provider customer or subscription reference that identifies an established owner. Attribute names must match the normalized database projection.
+
+When the provider supplies a monotonic per-resource revision, pass it as `providerVersion` on both events and resource DTOs. Use the same ordering for a resource in both paths. If the version is unavailable, leave it unset and implement the corresponding authoritative retrieval method. The core can perform that lookup when processing webhooks. A provider dashboard GET check can use `HandlesWebhookProbes`.
 
 ## Sanitization
 
@@ -69,11 +71,13 @@ Prefer an allowlist over a denylist. Sanitization is a driver responsibility bec
 
 ## Idempotency and concurrency
 
-Use provider idempotency keys for creates and other retryable mutations. A repeated command must not create additional remote resources. Do not hold application database locks while calling the provider. Webhook normalization should be deterministic for the same event bytes.
+Forward the create DTO's idempotency key to the provider. The core persists and reuses the same outbound key when a create result is uncertain. Drivers whose provider cannot safely replay a create must recover by operation reference or reject the retry before submitting a second purchase. Translate a failure as `PaymentDeclined` or `InvalidBillingPayload` only when the provider definitively rejected the create.
 
-Reconciliation must stream authoritative normalized resources without directly mutating core tables or resolving application models. A request with a model and ID is targeted; a model without an ID, or an empty request, is a sweep. Honor the request cursor and page size and use a provider-side `since` filter when one exists. Document providers that cannot filter by update time.
+Use sanitized payloads and deterministic normalization for webhook redelivery.
 
-Return only the model kind and normalized resource DTO in each `ReconciliationResult`. The core resolves the billable from existing provider-ID rows, then calls the application's `ResolvesReconciliationBillables` implementation for unseen resources. An unresolved resource is skipped rather than terminating the sweep.
+Reconciliation must stream authoritative normalized resources without directly mutating core tables or resolving application models. A request with a model and ID is targeted. A model without an ID, or an empty request, is a sweep. IDs are exact provider resource IDs. Honor the request cursor and page size and use a provider-side `since` filter when one exists.
+
+Return the model kind and normalized resource DTO in each `ReconciliationResult`. The core preserves established billable ownership and subscription types. For unseen resources, the core checks related provider-ID rows and calls the application's `ResolvesReconciliationBillables` implementation if needed. Unresolved resources are skipped.
 
 ## Compliance tests
 

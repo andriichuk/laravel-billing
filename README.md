@@ -32,7 +32,13 @@ php artisan vendor:publish --tag=billing-migrations
 php artisan migrate
 ```
 
-The published configuration selects a default driver, driver-specific configuration, replaceable model classes, webhook queue routing, retention, and reconciliation chunk size.
+The published configuration selects a default driver, driver-specific settings, replaceable model classes, webhook queue routing, and retention. Set `BILLING_DRIVER` before using the default-driver API.
+
+### Upgrading an existing installation
+
+Pause billing writes and workers during the schema upgrade. Publish and run the new billing migrations, and rebuild the application's configuration and route caches. If the application already has a published `billing.php`, explicitly set `billing.webhooks.enabled` and populate `billing.webhooks.drivers` before restoring live webhook traffic.
+
+Provider date columns now use UTC. Reconcile existing records with the provider if the previous installation stored non-UTC wall times or imported deadlines with offsets. The subscription migration keeps historical rows when a new purchase reuses a type.
 
 ## Billable models
 
@@ -96,7 +102,7 @@ $customer = $user->syncBillingCustomer('acme', name: 'Updated Name');
 
 ## Subscriptions
 
-The builder validates common input, creates typed command data, and delegates remote work to `ManagesSubscriptions`:
+The builder validates common input, creates typed command data, and delegates remote work to `ManagesSubscriptions`.
 
 ```php
 $subscription = $user->newSubscription('default', 'price-123')
@@ -106,9 +112,11 @@ $subscription = $user->newSubscription('default', 'price-123')
     ->paymentMethod('pm-opaque-reference')
     ->withMetadata(['team' => 'platform'])
     ->withProviderOptions(['provider_specific_key' => 'value'])
-    ->idempotencyKey('subscription:user:'.$user->getKey())
+    ->idempotencyKey($purchaseIntentId)
     ->create();
 ```
+
+A create reserves its billing slot before making the provider request. Retry an uncertain create with the same arguments and idempotency key to recover the provider result. Use a new key for a new purchase after the earlier subscription ends. Call the create API after any enclosing billing database transaction commits. Repeated customer creation returns the existing customer mapping.
 
 Money uses validated decimal strings and uppercase ISO 4217 codes. Floats are intentionally not accepted. Cancellation drivers receive an explicit `CancellationMode::AtPeriodEnd` or `CancellationMode::Immediately`; pause, proration, quantity changes, and plan changes are separate optional capabilities.
 
@@ -128,19 +136,21 @@ Core orchestration throws `UnsupportedCapability` with the driver and capability
 
 ## Webhooks and queues
 
-The package registers:
+Explicitly enabling webhook ingress registers the delivery endpoint.
 
 ```text
 POST /billing/webhooks/{driver}
 ```
 
-The driver verifies the exact raw body before anything is persisted. Valid events are sanitized, stored idempotently in `billing_webhook_events`, and handed to a unique queue job. The job applies normalized events under database transactions and records attempts, status, errors, and timestamps. Unknown valid events remain available with `ignored` status and dispatch `WebhookIgnored`.
+The driver verifies the exact raw body before anything is persisted. The driver supplies sanitized data before the event is stored idempotently in `billing_webhook_events`. The ledger is the durable source for queue handoff and recovery. Workers atomically claim deliveries and checkpoint each completed item. Unknown valid events remain available with `ignored` status and dispatch `WebhookIgnored`.
 
-Configure a durable queue in production and run a worker:
+Configure a durable queue and run both the worker and Laravel scheduler in production.
 
 ```dotenv
 QUEUE_CONNECTION=redis
 BILLING_DRIVER=acme
+BILLING_WEBHOOKS_ENABLED=true
+BILLING_WEBHOOK_DRIVERS=acme
 ```
 
 ```bash
@@ -167,7 +177,7 @@ php artisan billing:reconcile --driver=acme --since="2026-09-01T00:00:00Z"
 php artisan billing:reconcile --model=subscription --id=123 --force
 ```
 
-Drivers implement `ReconcilesResources` and stream normalized provider resources. A model without an ID requests a sweep; a model and ID request one resource. `since` is provider-dependent, while `cursor` and `pageSize` let scheduled jobs resume bounded pages.
+Drivers implement `ReconcilesResources` and stream normalized provider resources. IDs match exact provider resource identifiers. A model without an ID requests a sweep; a model and ID request one resource. `since` is provider-dependent, while `cursor` and `pageSize` let scheduled jobs resume bounded pages.
 
 The core resolves a resource's billable from the matching local provider-ID row. For a provider resource that has never been seen locally, bind `ResolvesReconciliationBillables` in the application and map provider data to a persisted model:
 
@@ -177,7 +187,7 @@ use Andriichuk\LaravelBilling\Contracts\ResolvesReconciliationBillables;
 $this->app->bind(ResolvesReconciliationBillables::class, AccountBillingResolver::class);
 ```
 
-The resolver receives the driver name, model kind, and resource DTO. Return `null` when it cannot resolve the owner; reconciliation reports and skips that orphan without failing the sweep.
+The resolver receives the driver name, model kind, and resource DTO. For unseen subscriptions and transactions, the core also checks established customer and subscription mappings. Return `null` when the resolver cannot identify the owner; reconciliation reports and skips that orphan without failing the sweep.
 
 Subscription and transaction lifecycle events are emitted through the same synchronizer used by webhook projections. They include the persisted billing model and provider resource identity, so listeners can re-read authoritative state under their own lock. Events are dispatched only when projection attributes changed; `--force` explicitly replays them. `--dry-run` performs the same comparison but writes and dispatches nothing.
 
@@ -214,7 +224,7 @@ composer check
 composer validate --strict
 ```
 
-The bundled fake driver records requests in memory, simulates failures, supports signed webhooks and reconciliation, and enables full lifecycle tests without network calls. External drivers can extend `DriverComplianceTestCase`; see [docs/driver-authoring.md](docs/driver-authoring.md).
+The bundled fake driver records requests in memory, simulates failures, honors create idempotency keys, and enables full lifecycle tests without network calls. Applications can opt into it in local and testing environments through `billing.drivers.fake.enabled` and an explicit `billing.drivers.fake.secret`. External drivers can extend `DriverComplianceTestCase`; see [docs/driver-authoring.md](docs/driver-authoring.md).
 
 ## License
 

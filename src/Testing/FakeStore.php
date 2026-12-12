@@ -42,6 +42,16 @@ final class FakeStore
      */
     public array $failures = [];
 
+    /**
+     * @var array<string, CustomerData>
+     */
+    public array $customerCreates = [];
+
+    /**
+     * @var array<string, SubscriptionData>
+     */
+    public array $subscriptionCreates = [];
+
     public int $customerSequence = 0;
 
     public int $subscriptionSequence = 0;

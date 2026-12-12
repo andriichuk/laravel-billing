@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Andriichuk\LaravelBilling\Models;
 
 use Andriichuk\LaravelBilling\BillingManager;
+use Andriichuk\LaravelBilling\Casts\UtcDateTime;
 use Andriichuk\LaravelBilling\Concerns\ComparesJsonAttributes;
 use Andriichuk\LaravelBilling\Contracts\ManagesCustomers;
 use Andriichuk\LaravelBilling\Enums\Capability;
@@ -34,7 +35,7 @@ class Customer extends Model
 
     protected function casts(): array
     {
-        return ['trial_ends_at' => 'immutable_datetime', 'provider_data' => 'array', 'metadata' => 'array'];
+        return ['trial_ends_at' => UtcDateTime::class, 'provider_data' => 'array', 'metadata' => 'array'];
     }
 
     /**
@@ -48,17 +49,19 @@ class Customer extends Model
     public function syncFromProvider(): self
     {
         $driver = app(BillingManager::class)->require(Capability::Customers, $this->driver);
-
         if (! $driver instanceof ManagesCustomers) {
             throw UnsupportedCapability::for($driver, Capability::Customers);
         }
-
         $billable = $this->billable()->first();
-
         if (! $billable instanceof Model) {
             throw new \LogicException('Billing customer has no billable model.');
         }
 
-        return app(BillingSynchronizer::class)->customer($billable, $this->driver, $driver->retrieveCustomer(new CustomerReference($this->provider_customer_id)));
+        $sync = app(BillingSynchronizer::class);
+        $version = $sync->version($this);
+        $data = $driver->retrieveCustomer(new CustomerReference($this->provider_customer_id));
+        $sync->assertReference($this->provider_customer_id, $data->reference->id);
+
+        return $sync->projectAfterRequest($billable, $this->driver, $data, $version);
     }
 }

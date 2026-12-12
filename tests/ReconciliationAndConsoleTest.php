@@ -134,6 +134,28 @@ final class ReconciliationAndConsoleTest extends TestCase
     }
 
     #[Test]
+    public function a_provider_sweep_receives_pagination_and_can_use_an_established_customer_binding(): void
+    {
+        $user = User::query()->create(['name' => 'Ada']);
+        $customer = $user->createBillingCustomer();
+        $driver = app(BillingManager::class)->driver();
+        self::assertInstanceOf(FakeDriver::class, $driver);
+        $driver->addReconciliationResult(new ReconciliationResult('subscription', new SubscriptionData(
+            new SubscriptionReference('remote-subscription'),
+            'default',
+            SubscriptionStatus::Active,
+            customerId: $customer->provider_customer_id,
+        )));
+
+        $this->artisanCommand('billing:reconcile', ['--cursor' => 'previous-page', '--page-size' => '15'])->assertSuccessful();
+        self::assertSame('remote-subscription', $user->subscription()?->provider_subscription_id);
+        $request = collect($driver->recordedRequests())->firstWhere('operation', 'reconcile');
+        self::assertInstanceOf(ReconciliationRequest::class, $request['data'] ?? null);
+        self::assertSame('previous-page', $request['data']->cursor);
+        self::assertSame(15, $request['data']->pageSize);
+    }
+
+    #[Test]
     public function routes_and_safe_console_defaults_are_registered(): void
     {
         self::assertNotNull(app('router')->getRoutes()->getByName('billing.webhooks'));

@@ -2,17 +2,19 @@
 
 ## Request pipeline
 
-The endpoint `POST /billing/webhooks/{driver}` resolves the named driver and preserves `Request::getContent()` without re-encoding. The driver authenticates those bytes, then parses and sanitizes the event. Invalid signatures return HTTP 400 before database persistence.
+The application enables `POST /billing/webhooks/{driver}` and explicitly lists enabled drivers in `billing.webhooks.drivers`. The controller preserves the original request bytes. The driver authenticates those bytes before parsing or persistence. Invalid signatures return HTTP 400. A driver may implement `HandlesWebhookProbes` for its provider's read-only GET configuration check.
 
-A unique `(driver, event_key)` ledger row is created before queue handoff. Concurrent duplicate inserts converge on the existing row through the database unique constraint. The response is HTTP 204 only after the dispatch call succeeds. A dispatch failure is recorded and propagated.
+The unique `(driver, event_key)` ledger row is the durable queue handoff. Provider redelivery can recover a failed handoff. Laravel's scheduler automatically retries pending and stale handoffs every minute while ingress is enabled. A failed processing attempt is eligible for automatic Laravel retries when the error is retryable, and for operator-driven recovery through the ledger.
 
-`ProcessWebhook` is unique by driver and event key. It marks processing attempts, restores the stored normalized events, and applies each event in a database transaction. Local mutations lock matching rows and use unique identifiers for idempotency. Retryable failures are recorded and rethrown to Laravel's queue. Unknown valid events are marked ignored and dispatch `WebhookIgnored`.
+A dispatch token identifies the current handoff. Workers claim the row atomically, then checkpoint each completed event. Built-in projection writes and the checkpoint share a database transaction when the models use the ledger's connection. Projection lifecycle events dispatch after commit. Custom handlers receive an optional third argument with a stable delivery key. Use it for idempotency when a handler writes externally or on a separate connection.
+
+A versioned event can update the projection only when its provider revision is newer. When versions cannot establish the order, the worker retrieves the current provider resource. Unknown valid events are stored with ignored status.
 
 ## Production configuration
 
-Use a durable queue backend. Configure `billing.webhooks.connection` and `billing.webhooks.queue` when billing work should be isolated. Keep the endpoint outside browser CSRF middleware, but retain provider signature verification and any appropriate rate limits.
+Enable only the active provider profiles and use a durable queue. Configure `billing.webhooks.connection` and `billing.webhooks.queue` to isolate billing work. Run a worker for that connection and queue and run Laravel's scheduler. On installations with published configuration, set `enabled` and `drivers` in the published file before caching routes. Keep the endpoint outside browser CSRF middleware.
 
-Monitor failed queue jobs and the webhook ledger. Recover failed or stuck rows with:
+Inspect processing failures with the ledger and the application's `WebhookFailed` listener. The ledger records the exception class so raw provider or database error text stays out of the stored error field. Recover failed or stuck rows with the retry command. Its `--pending` option restricts recovery to unfinished handoffs and stale jobs.
 
 ```bash
 php artisan billing:webhooks:retry --dry-run

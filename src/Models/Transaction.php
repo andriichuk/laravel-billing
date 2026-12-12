@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Andriichuk\LaravelBilling\Models;
 
 use Andriichuk\LaravelBilling\BillingManager;
+use Andriichuk\LaravelBilling\Casts\UtcDateTime;
 use Andriichuk\LaravelBilling\Concerns\ComparesJsonAttributes;
 use Andriichuk\LaravelBilling\Contracts\ManagesTransactions;
 use Andriichuk\LaravelBilling\Enums\Capability;
@@ -33,7 +34,7 @@ class Transaction extends Model
 
     protected function casts(): array
     {
-        return ['status' => TransactionStatus::class, 'billed_at' => 'immutable_datetime', 'provider_data' => 'array', 'metadata' => 'array'];
+        return ['status' => TransactionStatus::class, 'billed_at' => UtcDateTime::class, 'provider_data' => 'array', 'metadata' => 'array'];
     }
 
     /**
@@ -47,17 +48,19 @@ class Transaction extends Model
     public function syncFromProvider(): self
     {
         $driver = app(BillingManager::class)->require(Capability::Transactions, $this->driver);
-
         if (! $driver instanceof ManagesTransactions) {
             throw UnsupportedCapability::for($driver, Capability::Transactions);
         }
-
         $billable = $this->billable()->first();
-
         if (! $billable instanceof Model) {
             throw new \LogicException('Billing transaction has no billable model.');
         }
 
-        return app(BillingSynchronizer::class)->transaction($billable, $this->driver, $driver->retrieveTransaction(new TransactionReference($this->provider_transaction_id)));
+        $sync = app(BillingSynchronizer::class);
+        $version = $sync->version($this);
+        $data = $driver->retrieveTransaction(new TransactionReference($this->provider_transaction_id));
+        $sync->assertReference($this->provider_transaction_id, $data->reference->id);
+
+        return $sync->projectAfterRequest($billable, $this->driver, $data, $version);
     }
 }

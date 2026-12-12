@@ -17,7 +17,7 @@ return new class extends Migration
             $table->string('provider_customer_id');
             $table->string('name')->nullable();
             $table->string('email')->nullable();
-            $table->timestamp('trial_ends_at')->nullable();
+            $table->dateTime('trial_ends_at')->nullable();
             $table->json('provider_data')->nullable();
             $table->json('metadata')->nullable();
             $table->timestamps();
@@ -40,15 +40,14 @@ return new class extends Migration
             $table->string('billing_interval')->nullable();
             $table->unsignedInteger('billing_interval_count')->nullable();
             $table->boolean('auto_renew')->default(true);
-            $table->timestamp('trial_ends_at')->nullable();
-            $table->timestamp('next_charge_at')->nullable();
-            $table->timestamp('ends_at')->nullable();
-            $table->timestamp('paused_at')->nullable();
+            $table->dateTime('trial_ends_at')->nullable();
+            $table->dateTime('next_charge_at')->nullable();
+            $table->dateTime('ends_at')->nullable();
+            $table->dateTime('paused_at')->nullable();
             $table->json('provider_data')->nullable();
             $table->json('metadata')->nullable();
             $table->timestamps();
             $table->unique(['driver', 'provider_subscription_id']);
-            $table->unique(['billable_type', 'billable_id', 'driver', 'type'], 'billing_subscriptions_billable_driver_type_unique');
         });
         Schema::create('billing_transactions', function (Blueprint $table): void {
             $table->id();
@@ -60,7 +59,7 @@ return new class extends Migration
             $table->string('status');
             $table->string('amount')->nullable();
             $table->char('currency', 3)->nullable();
-            $table->timestamp('billed_at')->nullable();
+            $table->dateTime('billed_at')->nullable();
             $table->json('provider_data')->nullable();
             $table->json('metadata')->nullable();
             $table->timestamps();

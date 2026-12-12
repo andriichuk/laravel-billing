@@ -4,7 +4,9 @@
 
 Remote providers own billing truth. The four package tables are a normalized projection optimized for Laravel application concerns. A local row is not evidence that a remote operation succeeded; it is updated only from a successful driver result, a verified webhook, or reconciliation.
 
-Remote HTTP work happens before local locking. Projection updates use unique constraints, transactions, and row locks where an existing resource can be mutated concurrently. Provider identifiers are always scoped by driver.
+Creation commits a local reservation and provider idempotency key before sending the provider request. The projection and completion of that reservation commit together. A retry after an uncertain provider result uses the existing reservation. Other provider reads and mutations happen before locking the projection.
+
+Missing or stale projections can be repaired using provider resource revisions or authoritative reads. The synchronizer checks provider revisions and guards a fetched snapshot against concurrent local changes. Provider identifiers are scoped by driver, and established records keep their billable owner.
 
 ## Layers
 
@@ -27,7 +29,7 @@ Provider-specific options travel through `providerOptions`. Sanitized provider r
 
 ## Multiple providers
 
-Every resource has a `driver` column. Customer uniqueness is per billable and driver; subscription type uniqueness is per billable, driver, and type. A single user may therefore have independent `default` subscriptions with several providers.
+Every resource has a `driver` column. Each billable has one current customer mapping per driver and one current subscription per driver and type. Subscriptions retain provider-keyed history after their slots become available. A billable can have independent `default` subscriptions with several providers.
 
 The manager caches resolved driver instances for a request. Extensions must return a driver whose `name()` exactly matches the registration key.
 

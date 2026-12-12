@@ -7,10 +7,14 @@ namespace Andriichuk\LaravelBilling\Builders;
 use Andriichuk\LaravelBilling\BillingManager;
 use Andriichuk\LaravelBilling\Contracts\ManagesSubscriptions;
 use Andriichuk\LaravelBilling\Data\CreateSubscriptionData;
+use Andriichuk\LaravelBilling\Data\SubscriptionData;
 use Andriichuk\LaravelBilling\Enums\Capability;
+use Andriichuk\LaravelBilling\Exceptions\BillingConflict;
 use Andriichuk\LaravelBilling\Exceptions\InvalidBillingPayload;
 use Andriichuk\LaravelBilling\Exceptions\UnsupportedCapability;
 use Andriichuk\LaravelBilling\Models\Subscription;
+use Andriichuk\LaravelBilling\Support\BillingCreation;
+use Andriichuk\LaravelBilling\Support\BillingModels;
 use Andriichuk\LaravelBilling\Support\BillingSynchronizer;
 use Andriichuk\LaravelBilling\ValueObjects\CustomerReference;
 use Andriichuk\LaravelBilling\ValueObjects\PaymentMethodReference;
@@ -38,15 +42,11 @@ final class SubscriptionBuilder
 
     private ?string $idempotencyKey = null;
 
-    public function __construct(
-        private readonly Model $billable,
-        private readonly string $type,
-        private readonly string $price
-    ) {
+    public function __construct(private readonly Model $billable, private readonly string $type, private readonly string $price)
+    {
         if (! $billable->exists) {
             throw InvalidBillingPayload::because('The billable model must be persisted before subscribing.');
         }
-
         if (trim($type) === '' || trim($price) === '') {
             throw InvalidBillingPayload::because('Subscription type and price cannot be empty.');
         }
@@ -56,9 +56,7 @@ final class SubscriptionBuilder
     {
         if (trim($driver) === '') {
             throw InvalidBillingPayload::because('Driver name cannot be empty.');
-        }
-
-        $this->driverName = $driver;
+        } $this->driverName = $driver;
 
         return $this;
     }
@@ -67,9 +65,7 @@ final class SubscriptionBuilder
     {
         if ($quantity < 1) {
             throw InvalidBillingPayload::because('Subscription quantity must be at least 1.');
-        }
-
-        $this->quantity = $quantity;
+        } $this->quantity = $quantity;
 
         return $this;
     }
@@ -78,9 +74,7 @@ final class SubscriptionBuilder
     {
         if ($days < 0) {
             throw InvalidBillingPayload::because('Trial days cannot be negative.');
-        }
-
-        $this->trialDays = $days;
+        } $this->trialDays = $days;
 
         return $this;
     }
@@ -123,45 +117,47 @@ final class SubscriptionBuilder
     {
         $manager = app(BillingManager::class);
         $driver = $manager->require(Capability::Subscriptions, $this->driverName);
-
         if (! $driver instanceof ManagesSubscriptions) {
             throw UnsupportedCapability::for($driver, Capability::Subscriptions);
         }
-
         if ($this->trialDays !== null && ! $driver->supports(Capability::SubscriptionTrials)) {
             throw UnsupportedCapability::for($driver, Capability::SubscriptionTrials);
         }
-
         $key = $this->billable->getKey();
-
-        if (! is_int($key) && ! is_string($key)) {
-            throw InvalidBillingPayload::because('The billable model must have a scalar key.');
+        if (! $this->billable->exists || (! is_int($key) && ! is_string($key))) {
+            throw InvalidBillingPayload::because('The billable model must be persisted and have a scalar key.');
         }
-
         $driverName = $driver->name();
-        $existing = $this->billable->morphMany($this->subscriptionModel(), 'billable')->where('driver', $driverName)->where('type', $this->type)->first();
-
-        if ($existing !== null) {
-            throw InvalidBillingPayload::because("A [{$this->type}] subscription already exists for driver [{$driverName}].");
-        }
-
+        $billableType = $this->billable->getMorphClass();
+        $key = (string) $key;
+        $model = BillingModels::resolve('subscription', Subscription::class);
         $customer = method_exists($this->billable, 'billingCustomer') ? $this->billable->billingCustomer($driverName) : null;
-        $result = $driver->createSubscription(new CreateSubscriptionData($this->billable->getMorphClass(), (string) $key, $this->type, $this->price, $this->quantity, $this->trialDays, $customer === null ? null : new CustomerReference((string) $customer->provider_customer_id), $this->paymentMethod, $this->metadata, $this->providerOptions, $this->idempotencyKey));
+        $customerRef = $customer === null ? null : new CustomerReference((string) $customer->provider_customer_id);
 
-        return app(BillingSynchronizer::class)->subscription($this->billable, $driverName, $result);
-    }
+        return app(BillingCreation::class)->run(
+            new $model,
+            BillingCreation::slot(['subscription', $billableType, $key, $driverName, $this->type]),
+            $this->idempotencyKey,
+            [$this->price, $this->quantity, $this->trialDays, $customerRef, $this->paymentMethod, $this->metadata, $this->providerOptions],
+            function () use ($model, $driverName): ?Subscription {
+                $subscriptions = $this->billable->morphMany($model, 'billable')->where('driver', $driverName)->where('type', $this->type);
+                if ($subscriptions->occupyingSlot()->exists()) {
+                    throw new BillingConflict("A current [{$this->type}] subscription already exists for driver [{$driverName}].");
+                }
 
-    /**
-     * @return class-string<Subscription>
-     */
-    private function subscriptionModel(): string
-    {
-        $class = config('billing.models.subscription', Subscription::class);
+                return null;
+            },
+            fn (string $operationKey): SubscriptionData => $driver->createSubscription(new CreateSubscriptionData(
+                $billableType, $key, $this->type, $this->price, $this->quantity, $this->trialDays,
+                $customerRef, $this->paymentMethod, $this->metadata, $this->providerOptions, $operationKey,
+            )),
+            function (SubscriptionData $data) use ($driverName, $customerRef): Subscription {
+                if ($data->type !== $this->type || ($customerRef !== null && $data->customerId !== null && $data->customerId !== $customerRef->id)) {
+                    throw new BillingConflict('The provider created a subscription for a different slot or customer.');
+                }
 
-        if (! is_string($class) || ! is_a($class, Subscription::class, true)) {
-            throw new \LogicException('Configured subscription model must extend '.Subscription::class.'.');
-        }
-
-        return $class;
+                return app(BillingSynchronizer::class)->subscription($this->billable, $driverName, $data);
+            },
+        );
     }
 }

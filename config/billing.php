@@ -8,9 +8,9 @@ use Andriichuk\LaravelBilling\Models\Transaction;
 use Andriichuk\LaravelBilling\Models\WebhookEvent;
 
 return [
-    'default' => env('BILLING_DRIVER', 'fake'),
+    'default' => env('BILLING_DRIVER'),
     'drivers' => [
-        'fake' => ['secret' => env('BILLING_FAKE_WEBHOOK_SECRET', 'fake-secret')],
+        'fake' => ['enabled' => false, 'secret' => null],
     ],
     'models' => [
         'customer' => Customer::class,
@@ -19,7 +19,8 @@ return [
         'webhook_event' => WebhookEvent::class,
     ],
     'webhooks' => [
-        'enabled' => true,
+        'enabled' => env('BILLING_WEBHOOKS_ENABLED', false),
+        'drivers' => array_values(array_filter(array_map('trim', explode(',', (string) env('BILLING_WEBHOOK_DRIVERS', ''))))),
         'path' => 'billing/webhooks/{driver}',
         'middleware' => [],
         'connection' => null,

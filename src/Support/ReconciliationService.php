@@ -14,12 +14,14 @@ use Andriichuk\LaravelBilling\Data\ReconciliationSummary;
 use Andriichuk\LaravelBilling\Data\SubscriptionData;
 use Andriichuk\LaravelBilling\Data\TransactionData;
 use Andriichuk\LaravelBilling\Enums\Capability;
+use Andriichuk\LaravelBilling\Exceptions\BillingConflict;
+use Andriichuk\LaravelBilling\Exceptions\BillingResourceNotFound;
+use Andriichuk\LaravelBilling\Exceptions\InvalidBillingPayload;
 use Andriichuk\LaravelBilling\Exceptions\UnsupportedCapability;
 use Andriichuk\LaravelBilling\Models\Customer;
 use Andriichuk\LaravelBilling\Models\Subscription;
 use Andriichuk\LaravelBilling\Models\Transaction;
 use Illuminate\Database\Eloquent\Model;
-use InvalidArgumentException;
 
 final class ReconciliationService
 {
@@ -41,7 +43,23 @@ final class ReconciliationService
         $unchanged = 0;
         $skipped = 0;
 
+        $targetVersion = null;
+        if ($request->model !== null && $request->id !== null) {
+            $target = $this->synchronizer->prototype($request->model);
+            $existing = $this->synchronizer->resource($target, $driverName, (string) $request->id)->first();
+            $targetVersion = $existing === null ? 0 : $this->synchronizer->version($existing);
+        }
+
         foreach ($driver->reconcile($request) as $result) {
+            $type = match (true) {
+                $result->resource instanceof CustomerData => 'customer',
+                $result->resource instanceof SubscriptionData => 'subscription',
+                $result->resource instanceof TransactionData => 'transaction',
+            };
+            if ($result->model !== $type) {
+                throw InvalidBillingPayload::because('The reconciliation resource does not match the result model.');
+            }
+
             if ($request->model !== null && $request->model !== $result->model) {
                 continue;
             }
@@ -50,7 +68,9 @@ final class ReconciliationService
                 continue;
             }
 
-            $billable = $this->billable($driverName, $result);
+            $prototype = $this->synchronizer->prototype($type);
+            $existing = $this->synchronizer->resource($prototype, $driverName, $result->resource->reference->id)->first();
+            $billable = $this->billable($driverName, $result, $existing);
 
             if ($billable === null) {
                 $processed = $result->skipped(sprintf(
@@ -69,7 +89,7 @@ final class ReconciliationService
 
             $changed = $request->dryRun
                 ? $this->wouldChange($billable, $driverName, $result)
-                : $this->apply($billable, $driverName, $result, $request->force);
+                : $this->apply($billable, $driverName, $result, $prototype, $existing, $targetVersion, $request->force);
             $processed = $result->processed($changed);
 
             if ($changed) {
@@ -86,15 +106,25 @@ final class ReconciliationService
         return new ReconciliationSummary($reconciled, $unchanged, $skipped);
     }
 
-    private function apply(Model $billable, string $driver, ReconciliationResult $result, bool $force): bool
-    {
-        $model = match (true) {
-            $result->resource instanceof CustomerData => $this->synchronizer->customer($billable, $driver, $result->resource),
-            $result->resource instanceof SubscriptionData => $this->synchronizer->subscription($billable, $driver, $result->resource, force: $force),
-            $result->resource instanceof TransactionData => $this->synchronizer->transaction($billable, $driver, $result->resource, force: $force),
-        };
+    private function apply(
+        Model $billable,
+        string $driver,
+        ReconciliationResult $result,
+        Customer|Subscription|Transaction $prototype,
+        Customer|Subscription|Transaction|null $existing,
+        ?int $observed,
+        bool $force,
+    ): bool {
+        $data = $result->resource;
+        if ($observed === null) {
+            $observed = $existing === null ? 0 : $this->synchronizer->version($existing);
+            if ($existing !== null && ($data->providerVersion === null || $existing->getAttribute('provider_version') === null)) {
+                $data = $this->synchronizer->retrieve($driver, $prototype, $data->reference->id);
+            }
+        }
+        $model = $this->synchronizer->projectAfterRequest($billable, $driver, $data, $observed, $force);
 
-        return $model->wasRecentlyCreated || $model->wasChanged();
+        return $this->synchronizer->hasProjectionChanges($model);
     }
 
     private function wouldChange(Model $billable, string $driver, ReconciliationResult $result): bool
@@ -106,35 +136,34 @@ final class ReconciliationService
         };
     }
 
-    private function billable(string $driver, ReconciliationResult $result): ?Model
+    private function billable(string $driver, ReconciliationResult $result, Customer|Subscription|Transaction|null $existing): ?Model
     {
-        $row = match ($result->model) {
-            'customer' => $this->providerRow('customer', Customer::class, 'provider_customer_id', $driver, $result->resource->reference->id),
-            'subscription' => $this->providerRow('subscription', Subscription::class, 'provider_subscription_id', $driver, $result->resource->reference->id),
-            'transaction' => $this->providerRow('transaction', Transaction::class, 'provider_transaction_id', $driver, $result->resource->reference->id),
-            default => null,
-        };
+        if ($existing !== null) {
+            $owner = $existing->billable()->first();
+            if ($owner !== null && ($result->billableType !== null || $result->billableId !== null)) {
+                $suggested = $this->synchronizer->billable($result->billableType, $result->billableId);
+                if (! $owner->is($suggested)) {
+                    throw new BillingConflict('The reconciliation result names a different billable owner.');
+                }
+            }
 
-        if ($row instanceof Customer || $row instanceof Subscription || $row instanceof Transaction) {
-            $billable = $row->billable()->first();
-
-            return $billable instanceof Model ? $billable : null;
+            return $owner;
+        }
+        if ($result->billableType !== null || $result->billableId !== null) {
+            try {
+                return $this->synchronizer->billable($result->billableType, $result->billableId);
+            } catch (BillingResourceNotFound) {
+                return null;
+            }
         }
 
-        return $this->resolver->resolve($driver, $result->model, $result->resource);
-    }
+        $data = $result->resource;
+        $related = $this->synchronizer->relatedOwner(
+            $driver,
+            $data instanceof SubscriptionData ? $data->customerId : null,
+            $data instanceof TransactionData ? $data->subscriptionId : null,
+        );
 
-    /**
-     * @param  class-string<Model>  $default
-     */
-    private function providerRow(string $key, string $default, string $providerColumn, string $driver, string $providerId): ?Model
-    {
-        $class = config("billing.models.{$key}", $default);
-
-        if (! is_string($class) || ! is_a($class, $default, true)) {
-            throw new InvalidArgumentException("Configured billing model [{$key}] must extend {$default}.");
-        }
-
-        return $class::query()->where('driver', $driver)->where($providerColumn, $providerId)->first();
+        return $related?->billable()->first() ?? $this->resolver->resolve($driver, $result->model, $data);
     }
 }
